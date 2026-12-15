@@ -1,0 +1,166 @@
+"""
+Tests for multi-label design: PTB-XL label mapping, AUROC, training loop, and preprocessing.
+"""
+
+import json
+
+import numpy as np
+import pytest
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
+from src.models.labels import DIAGNOSIS_CLASSES, scp_to_targets
+from src.models.onnx_classifier import EkgOnnxClassifier, ModelPrediction, export_onnx
+from src.models.resnet1d import ResNet1D18
+from src.models.train import auroc, build_loss, per_class_auroc, train_one_epoch
+
+
+# ---------- label mapping ----------
+
+def test_scp_norm_maps_to_normal_only():
+    assert scp_to_targets({"NORM": 100.0}) == [1.0, 0.0, 0.0, 0.0]
+
+
+def test_multilabel_record_sets_several_targets():
+    # 1st-degree AV block together with LVH
+    assert scp_to_targets({"1AVB": 80.0, "LVH": 60.0}) == [0.0, 1.0, 0.0, 1.0]
+
+
+def test_incomplete_bbb_codes_map_to_one_target():
+    assert scp_to_targets({"IRBBB": 90.0}) == [0.0, 0.0, 1.0, 0.0]
+    assert scp_to_targets({"ILBBB": 90.0}) == [0.0, 0.0, 1.0, 0.0]
+
+
+def test_low_likelihood_codes_are_ignored():
+    assert scp_to_targets({"LVH": 30.0}) == [0.0, 0.0, 0.0, 0.0]
+    assert scp_to_targets({"LVH": 30.0}, min_likelihood=0.0) == [0.0, 0.0, 0.0, 1.0]
+
+
+def test_unmapped_codes_are_ignored():
+    assert scp_to_targets({"SOMETHING_ELSE": 100.0}) == [0.0, 0.0, 0.0, 0.0]
+
+
+# ---------- AUROC ----------
+
+def test_auroc_perfect_and_reversed():
+    y = np.array([0, 0, 1, 1])
+    assert auroc(y, np.array([0.1, 0.2, 0.8, 0.9])) == pytest.approx(1.0)
+    assert auroc(y, np.array([0.9, 0.8, 0.2, 0.1])) == pytest.approx(0.0)
+
+
+def test_auroc_ties_give_half():
+    y = np.array([0, 1, 0, 1])
+    assert auroc(y, np.array([0.5, 0.5, 0.5, 0.5])) == pytest.approx(0.5)
+
+
+def test_auroc_matches_pairwise_definition():
+    rng = np.random.RandomState(0)
+    y = rng.randint(0, 2, size=200)
+    s = rng.rand(200)
+    pos, neg = s[y == 1], s[y == 0]
+    pairwise = np.mean([(p > n) + 0.5 * (p == n) for p in pos for n in neg])
+    assert auroc(y, s) == pytest.approx(pairwise, abs=1e-9)
+
+
+def test_auroc_nan_when_single_class():
+    assert np.isnan(auroc(np.array([1, 1, 1]), np.array([0.2, 0.5, 0.9])))
+
+
+def test_per_class_auroc_keys():
+    y = np.random.RandomState(1).randint(0, 2, size=(50, len(DIAGNOSIS_CLASSES)))
+    s = np.random.RandomState(2).rand(50, len(DIAGNOSIS_CLASSES))
+    out = per_class_auroc(y, s, DIAGNOSIS_CLASSES)
+    assert set(out) == set(DIAGNOSIS_CLASSES)
+
+
+# ---------- training loop ----------
+
+def test_training_reduces_loss_on_learnable_signal():
+    """Smoke test: the model can fit a simple rule (sign of lead I mean) on a tiny set."""
+    torch.manual_seed(0)
+    rng = np.random.RandomState(0)
+    n = 32
+    x = rng.randn(n, 12, 1000).astype(np.float32) * 0.1
+    signs = rng.choice([-1.0, 1.0], size=n)
+    x[:, 0, :] += signs[:, None] * 0.5          # lead I carries the label
+    y = np.stack([(signs > 0), (signs < 0), np.zeros(n), np.zeros(n)], axis=1).astype(np.float32)
+
+    loader = DataLoader(TensorDataset(torch.from_numpy(x), torch.from_numpy(y)), batch_size=16, shuffle=True)
+    model = ResNet1D18(num_classes=len(DIAGNOSIS_CLASSES))
+    opt = torch.optim.Adam(model.parameters(), lr=3e-3)
+    crit = build_loss()
+
+    first = train_one_epoch(model, loader, opt, crit)
+    last = first
+    for _ in range(4):
+        last = train_one_epoch(model, loader, opt, crit)
+    assert last < first
+
+
+# ---------- export sidecar and preprocessing ----------
+
+@pytest.fixture(scope="module")
+def multilabel_model(tmp_path_factory):
+    torch.manual_seed(0)
+    path = tmp_path_factory.mktemp("ml") / "model.onnx"
+    export_onnx(ResNet1D18(num_classes=len(DIAGNOSIS_CLASSES)), path, trained=True)
+    return path
+
+
+def test_sidecar_declares_multilabel_and_preprocessing(multilabel_model):
+    meta = json.loads(multilabel_model.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["task"] == "multilabel"
+    assert meta["output_activation"] == "sigmoid"
+    assert meta["loss"] == "bce_with_logits"
+    assert meta["preprocessing"]["bandpass_hz"] == [0.5, 40.0]
+    assert meta["trained"] is True
+
+
+def test_probabilities_in_unit_interval(multilabel_model):
+    """Each target gets its own sigmoid probability in [0, 1]."""
+    clf = EkgOnnxClassifier(multilabel_model)
+    pred = clf.predict(np.random.RandomState(3).randn(12, 1000).astype(np.float32))
+    assert set(pred.probabilities) == set(DIAGNOSIS_CLASSES)
+    assert all(0.0 <= p <= 1.0 for p in pred.probabilities.values())
+
+
+def test_positive_labels_threshold():
+    pred = ModelPrediction(
+        probabilities={"NORMAL": 0.1, "AV_BLOCK_1ST": 0.8, "INCOMPLETE_BBB": 0.6, "LVH": 0.2},
+        top_class="AV_BLOCK_1ST",
+        trained=True,
+    )
+    assert pred.positive_labels(0.5) == ["AV_BLOCK_1ST", "INCOMPLETE_BBB"]
+    assert pred.positive_labels(0.9) == []
+
+
+def test_preprocessing_removes_dc_offset(multilabel_model):
+    """Training and inference share the bandpass filter, so a constant offset is removed."""
+    clf = EkgOnnxClassifier(multilabel_model)
+    out = clf.preprocess(np.full((12, 1000), 1.0, dtype=np.float32))
+    assert out.shape == (12, 1000)
+    assert abs(float(np.mean(out[:, 300:700]))) < 0.05
+
+
+# ---------- fp16 inference copy ----------
+
+def test_fp16_conversion_writes_sidecar_and_matches_fp32(multilabel_model, tmp_path):
+    from src.models.convert import to_fp16
+
+    fp16_path = to_fp16(multilabel_model, tmp_path / "ekg_resnet18_fp16.onnx")
+    assert fp16_path.exists()
+    assert fp16_path.stat().st_size < multilabel_model.stat().st_size * 0.6
+
+    meta16 = json.loads(fp16_path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta16["precision"] == "fp16"
+    assert meta16["source_model"] == multilabel_model.name
+
+    x = np.random.RandomState(4).randn(12, 1000).astype(np.float32)
+    p32 = EkgOnnxClassifier(multilabel_model)
+    p16 = EkgOnnxClassifier(fp16_path)
+    assert p16.precision == "fp16"
+    assert p32.precision == "fp32"
+    for cls in DIAGNOSIS_CLASSES:
+        a = p32.predict(x).probabilities[cls]
+        b = p16.predict(x).probabilities[cls]
+        assert b == pytest.approx(a, abs=5e-3)
