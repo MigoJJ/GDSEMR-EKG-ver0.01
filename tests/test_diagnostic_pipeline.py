@@ -117,8 +117,8 @@ def test_model_cannot_set_stemi_flag(exported_model):
 def test_discordance_alerts_when_model_trained():
     """Trained-model alerts: model-vs-rule disagreement is flagged for review."""
     pred = ModelPrediction(
-        probabilities={"NORMAL": 0.1, "AV_BLOCK_1ST": 0.7, "INCOMPLETE_BBB": 0.1, "LVH": 0.1},
-        top_class="AV_BLOCK_1ST",
+        probabilities={"1AVB": 0.7, "IRBBB": 0.1, "LVH": 0.1, "ILBBB": 0.1},
+        top_class="1AVB",
         trained=True,
     )
     # PR is normal (160 ms) but model says 1st-degree AV block -> discordance
@@ -128,7 +128,7 @@ def test_discordance_alerts_when_model_trained():
         pred,
         "ACTIVE",
     )
-    assert any("AI finding: AV_BLOCK_1ST" in a for a in alerts)
+    assert any("AI finding: 1AVB" in a for a in alerts)
     assert any("Discordance AV block" in a for a in alerts)
     assert not any("Discordance LVH" in a for a in alerts)
 

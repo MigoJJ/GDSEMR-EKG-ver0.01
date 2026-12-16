@@ -114,7 +114,7 @@ class DiagnosticPipeline:
 
         # Model findings (only when trained)
         for cls, prob in model.probabilities.items():
-            if cls == "NORMAL" or prob < MODEL_PROB_ALERT:
+            if prob < MODEL_PROB_ALERT:
                 continue
             alerts.append(f"AI finding: {cls} (p={prob:.2f})")
 
@@ -128,7 +128,7 @@ class DiagnosticPipeline:
             )
 
         rule_av1 = features.pr_interval_ms > PR_PROLONGED_MS
-        model_av1 = model.probabilities.get("AV_BLOCK_1ST", 0.0) >= MODEL_PROB_ALERT
+        model_av1 = model.probabilities.get("1AVB", 0.0) >= MODEL_PROB_ALERT
         if model_av1 != rule_av1:
             alerts.append(
                 f"Discordance AV block: AI={'positive' if model_av1 else 'negative'}, "

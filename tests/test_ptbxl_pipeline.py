@@ -18,7 +18,7 @@ from src.models.resnet1d import ResNet1D18
 from src.models.train import fit
 
 PTBXL_LEAD_NAMES = ["I", "II", "III", "AVR", "AVL", "AVF", "V1", "V2", "V3", "V4", "V5", "V6"]
-CODES = ["NORM", "1AVB", "IRBBB", "ILBBB", "LVH", "STTC"]
+CODES = ["NORM"] + DIAGNOSIS_CLASSES
 
 
 def _make_ptbxl(root, n=24):
@@ -29,7 +29,8 @@ def _make_ptbxl(root, n=24):
 
     rows = []
     for i in range(1, n + 1):
-        code_sets = [{"NORM": 100.0}, {"1AVB": 80.0, "LVH": 60.0}, {"IRBBB": 90.0}, {"STTC": 70.0}]
+        # i % 5 == 4 -> rhythm-only record (no NORM, no diagnostic code): excluded
+        code_sets = [{"NORM": 100.0}, {"1AVB": 80.0, "LVH": 60.0}, {"IRBBB": 90.0}, {"ISCAL": 70.0}, {"AFIB": 100.0}]
         scp = code_sets[i % len(code_sets)]
         name = f"{i:05d}_lr"
         sig = (rng.randn(1000, 12) * 0.1).astype(np.float64)
@@ -72,7 +73,9 @@ def test_reorder_leads_matches_project_order():
 def test_prepare_cache_splits_and_targets(ptbxl_dir, tmp_path):
     counts = prepare_cache(ptbxl_dir, tmp_path, limit=None)
     assert counts["skipped"] == 0
-    assert counts["train"] + counts["val"] + counts["test"] == 24
+    # records 4, 9, 14, 19, 24 are rhythm-only -> excluded
+    assert counts["excluded_no_label"] == 5
+    assert counts["train"] + counts["val"] + counts["test"] == 19
 
     data = load_cache(tmp_path / "ptbxl_100hz.npz")
     assert data["X_train"].shape[1:] == (12, 1000)
@@ -80,6 +83,8 @@ def test_prepare_cache_splits_and_targets(ptbxl_dir, tmp_path):
     assert data["y_train"].shape[1] == len(DIAGNOSIS_CLASSES)
     # Every target row is multi-hot with values in {0, 1}
     assert set(np.unique(data["y_train"])).issubset({0.0, 1.0})
+    # normal ECGs (NORM) are kept as all-zero target rows
+    assert (data["y_train"].sum(axis=1) == 0).any()
 
 
 def test_prepare_cache_fails_on_unknown_label_code(tmp_path, monkeypatch):

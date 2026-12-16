@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from ..models.labels import DIAGNOSIS_CLASSES, SCP_TO_TARGET, scp_to_targets
+from ..models.labels import DIAGNOSIS_CLASSES, SCP_TO_TARGET, is_normal, scp_to_targets
 from ..preprocessor import ECGPreprocessor
 
 PROJECT_LEADS: List[str] = ["I", "II", "III", "aVR", "aVL", "aVF", "V1", "V2", "V3", "V4", "V5", "V6"]
@@ -82,8 +82,9 @@ def prepare_cache(
     """
     Build filtered float16 arrays per split and write them to out_dir/ptbxl_100hz.npz.
 
-    Returns the number of records per split. Records that fail to load are skipped and
-    their count is returned under 'skipped'.
+    Returns the number of records per split. Records that fail to load are counted under
+    'skipped'. Records with no diagnostic label and no NORM statement (rhythm/form codes
+    only) are excluded under 'excluded_no_label' because they are neither normal nor diseased.
     """
     ptbxl_dir, out_dir = Path(ptbxl_dir), Path(out_dir)
     check_label_codes(ptbxl_dir)
@@ -95,10 +96,15 @@ def prepare_cache(
     splits = {"train": TRAIN_FOLDS, "val": VAL_FOLDS, "test": TEST_FOLDS}
     arrays: Dict[str, Tuple[list, list]] = {k: ([], []) for k in splits}
     skipped = 0
+    excluded_no_label = 0
 
     for ecg_id, row in df.iterrows():
         split = next((name for name, folds in splits.items() if int(row["strat_fold"]) in folds), None)
         if split is None:
+            continue
+        target_vec = np.asarray(row["targets"], dtype=np.float32)
+        if target_vec.sum() == 0 and not is_normal(row["scp_dict"]):
+            excluded_no_label += 1
             continue
         try:
             raw = load_record(ptbxl_dir, row["filename_lr"])
@@ -107,10 +113,10 @@ def prepare_cache(
             continue
         filtered = pre.filter_signal(raw.astype(np.float64)).astype(np.float16)
         arrays[split][0].append(filtered)
-        arrays[split][1].append(np.asarray(row["targets"], dtype=np.float32))
+        arrays[split][1].append(target_vec)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    counts: Dict[str, int] = {"skipped": skipped}
+    counts: Dict[str, int] = {"skipped": skipped, "excluded_no_label": excluded_no_label}
     payload = {}
     for split, (xs, ys) in arrays.items():
         x = np.stack(xs) if xs else np.zeros((0, 12, N_SAMPLES), np.float16)

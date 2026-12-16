@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from src.models.labels import DIAGNOSIS_CLASSES, scp_to_targets
+from src.models.labels import DIAGNOSIS_CLASSES, is_normal, scp_to_targets
 from src.models.onnx_classifier import EkgOnnxClassifier, ModelPrediction, export_onnx
 from src.models.resnet1d import ResNet1D18
 from src.models.train import auroc, build_loss, per_class_auroc, train_one_epoch
@@ -17,27 +17,40 @@ from src.models.train import auroc, build_loss, per_class_auroc, train_one_epoch
 
 # ---------- label mapping ----------
 
-def test_scp_norm_maps_to_normal_only():
-    assert scp_to_targets({"NORM": 100.0}) == [1.0, 0.0, 0.0, 0.0]
+def _vec(*targets):
+    return [1.0 if c in targets else 0.0 for c in DIAGNOSIS_CLASSES]
+
+
+def test_norm_is_not_an_output_class():
+    assert "NORM" not in DIAGNOSIS_CLASSES
+    assert scp_to_targets({"NORM": 100.0}) == [0.0] * len(DIAGNOSIS_CLASSES)
+    assert is_normal({"NORM": 100.0}) is True
+    assert is_normal({"1AVB": 100.0}) is False
 
 
 def test_multilabel_record_sets_several_targets():
-    # 1st-degree AV block together with LVH
-    assert scp_to_targets({"1AVB": 80.0, "LVH": 60.0}) == [0.0, 1.0, 0.0, 1.0]
+    assert scp_to_targets({"1AVB": 80.0, "LVH": 60.0}) == _vec("1AVB", "LVH")
 
 
-def test_incomplete_bbb_codes_map_to_one_target():
-    assert scp_to_targets({"IRBBB": 90.0}) == [0.0, 0.0, 1.0, 0.0]
-    assert scp_to_targets({"ILBBB": 90.0}) == [0.0, 0.0, 1.0, 0.0]
+def test_right_and_left_incomplete_bbb_are_separate():
+    assert scp_to_targets({"IRBBB": 90.0}) == _vec("IRBBB")
+    assert scp_to_targets({"ILBBB": 90.0}) == _vec("ILBBB")
+    assert "IRBBB" in DIAGNOSIS_CLASSES and "ILBBB" in DIAGNOSIS_CLASSES
 
 
 def test_low_likelihood_codes_are_ignored():
-    assert scp_to_targets({"LVH": 30.0}) == [0.0, 0.0, 0.0, 0.0]
-    assert scp_to_targets({"LVH": 30.0}, min_likelihood=0.0) == [0.0, 0.0, 0.0, 1.0]
+    assert scp_to_targets({"LVH": 30.0}) == _vec()
+    assert scp_to_targets({"LVH": 30.0}, min_likelihood=0.0) == _vec("LVH")
+
+
+def test_class_list_covers_all_non_norm_diagnostic_codes():
+    # PTB-XL 1.0.3 has 44 diagnostic statements; NORM is excluded -> 43 classes
+    assert len(DIAGNOSIS_CLASSES) == 43
+    assert len(set(DIAGNOSIS_CLASSES)) == len(DIAGNOSIS_CLASSES)
 
 
 def test_unmapped_codes_are_ignored():
-    assert scp_to_targets({"SOMETHING_ELSE": 100.0}) == [0.0, 0.0, 0.0, 0.0]
+    assert scp_to_targets({"SOMETHING_ELSE": 100.0}) == _vec()
 
 
 # ---------- AUROC ----------
@@ -83,7 +96,9 @@ def test_training_reduces_loss_on_learnable_signal():
     x = rng.randn(n, 12, 1000).astype(np.float32) * 0.1
     signs = rng.choice([-1.0, 1.0], size=n)
     x[:, 0, :] += signs[:, None] * 0.5          # lead I carries the label
-    y = np.stack([(signs > 0), (signs < 0), np.zeros(n), np.zeros(n)], axis=1).astype(np.float32)
+    y = np.zeros((n, len(DIAGNOSIS_CLASSES)), dtype=np.float32)
+    y[:, 0] = (signs > 0)   # first class carries the label
+    y[:, 1] = (signs < 0)
 
     loader = DataLoader(TensorDataset(torch.from_numpy(x), torch.from_numpy(y)), batch_size=16, shuffle=True)
     model = ResNet1D18(num_classes=len(DIAGNOSIS_CLASSES))
@@ -126,11 +141,11 @@ def test_probabilities_in_unit_interval(multilabel_model):
 
 def test_positive_labels_threshold():
     pred = ModelPrediction(
-        probabilities={"NORMAL": 0.1, "AV_BLOCK_1ST": 0.8, "INCOMPLETE_BBB": 0.6, "LVH": 0.2},
-        top_class="AV_BLOCK_1ST",
+        probabilities={"1AVB": 0.8, "IRBBB": 0.6, "LVH": 0.2, "ILBBB": 0.1},
+        top_class="1AVB",
         trained=True,
     )
-    assert pred.positive_labels(0.5) == ["AV_BLOCK_1ST", "INCOMPLETE_BBB"]
+    assert pred.positive_labels(0.5) == ["1AVB", "IRBBB"]
     assert pred.positive_labels(0.9) == []
 
 

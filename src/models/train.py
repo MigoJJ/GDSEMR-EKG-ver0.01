@@ -58,24 +58,15 @@ def auroc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     Binary AUROC via the Mann-Whitney rank statistic (ties get average rank).
     Returns NaN when only one class is present.
     """
+    from scipy.stats import rankdata
+
     y_true = np.asarray(y_true).astype(int)
     y_score = np.asarray(y_score, dtype=float)
     n_pos = int(y_true.sum())
     n_neg = len(y_true) - n_pos
     if n_pos == 0 or n_neg == 0:
         return float("nan")
-
-    order = np.argsort(y_score, kind="mergesort")
-    sorted_scores = y_score[order]
-    ranks = np.empty(len(y_score), dtype=float)
-    i = 0
-    while i < len(sorted_scores):
-        j = i
-        while j + 1 < len(sorted_scores) and sorted_scores[j + 1] == sorted_scores[i]:
-            j += 1
-        ranks[order[i:j + 1]] = 0.5 * (i + j) + 1.0  # average 1-based rank
-        i = j + 1
-
+    ranks = rankdata(y_score, method="average")
     rank_sum_pos = ranks[y_true == 1].sum()
     return float((rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
