@@ -11,8 +11,8 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from src.models.labels import DIAGNOSIS_CLASSES, is_normal, scp_to_targets
 from src.models.onnx_classifier import EkgOnnxClassifier, ModelPrediction, export_onnx
-from src.models.resnet1d import ResNet1D18
-from src.models.train import auroc, build_loss, per_class_auroc, train_one_epoch
+from src.models.multiscale_cnn import MultiScaleSEBiGRU
+from src.models.train import auroc, build_loss, build_pos_weight, per_class_auroc, train_one_epoch
 
 
 # ---------- label mapping ----------
@@ -88,6 +88,23 @@ def test_per_class_auroc_keys():
 
 # ---------- training loop ----------
 
+def test_pos_weight_clipping_and_missing_positives():
+    y = np.zeros((100, 4), dtype=np.float32)
+    y[:50, 0] = 1
+    y[:10, 1] = 1
+    y[0, 2] = 1
+    with pytest.warns(UserWarning, match="no positive"):
+        weights = build_pos_weight(y)
+    torch.testing.assert_close(weights, torch.tensor([1., 9., 15., 15.]))
+    assert weights.device.type == "cpu"
+    assert build_loss(weights).pos_weight is weights
+
+
+@pytest.mark.parametrize("targets", [np.empty((0, 2)), np.array([0, 1]), np.array([[0, 2]])])
+def test_pos_weight_rejects_invalid_targets(targets):
+    with pytest.raises(ValueError):
+        build_pos_weight(targets)
+
 def test_training_reduces_loss_on_learnable_signal():
     """Smoke test: the model can fit a simple rule (sign of lead I mean) on a tiny set."""
     torch.manual_seed(0)
@@ -101,7 +118,7 @@ def test_training_reduces_loss_on_learnable_signal():
     y[:, 1] = (signs < 0)
 
     loader = DataLoader(TensorDataset(torch.from_numpy(x), torch.from_numpy(y)), batch_size=16, shuffle=True)
-    model = ResNet1D18(num_classes=len(DIAGNOSIS_CLASSES))
+    model = MultiScaleSEBiGRU(num_classes=len(DIAGNOSIS_CLASSES))
     opt = torch.optim.Adam(model.parameters(), lr=3e-3)
     crit = build_loss()
 
@@ -118,13 +135,14 @@ def test_training_reduces_loss_on_learnable_signal():
 def multilabel_model(tmp_path_factory):
     torch.manual_seed(0)
     path = tmp_path_factory.mktemp("ml") / "model.onnx"
-    export_onnx(ResNet1D18(num_classes=len(DIAGNOSIS_CLASSES)), path, trained=True)
+    export_onnx(MultiScaleSEBiGRU(num_classes=len(DIAGNOSIS_CLASSES)), path, trained=True)
     return path
 
 
 def test_sidecar_declares_multilabel_and_preprocessing(multilabel_model):
     meta = json.loads(multilabel_model.with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["task"] == "multilabel"
+    assert meta["model"] == "MultiScaleSEBiGRU"
     assert meta["output_activation"] == "sigmoid"
     assert meta["loss"] == "bce_with_logits"
     assert meta["preprocessing"]["bandpass_hz"] == [0.5, 40.0]
@@ -162,7 +180,7 @@ def test_preprocessing_removes_dc_offset(multilabel_model):
 def test_fp16_conversion_writes_sidecar_and_matches_fp32(multilabel_model, tmp_path):
     from src.models.convert import to_fp16
 
-    fp16_path = to_fp16(multilabel_model, tmp_path / "ekg_resnet18_fp16.onnx")
+    fp16_path = to_fp16(multilabel_model, tmp_path / "ekg_multiscale_se_bigru_v2_fp16.onnx")
     assert fp16_path.exists()
     assert fp16_path.stat().st_size < multilabel_model.stat().st_size * 0.6
 

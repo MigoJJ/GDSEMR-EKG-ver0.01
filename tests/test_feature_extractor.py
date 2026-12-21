@@ -60,6 +60,20 @@ def test_preprocessor_filtering():
     assert np.std(filtered[0] - clean) < np.std(raw[0] - clean)
 
 
+def test_preprocessor_sos_rejects_invalid_and_short_signals():
+    pre = ECGPreprocessor()
+    with pytest.raises(ValueError, match="too short"):
+        pre.filter_signal(np.zeros((12, 10)))
+    with pytest.raises(ValueError, match="finite"):
+        pre.filter_signal(np.full((12, 1000), np.nan))
+
+
+def test_preprocessor_handles_signal_orientations_equally():
+    pre = ECGPreprocessor()
+    raw = np.random.default_rng(8).normal(size=(12, 1000))
+    np.testing.assert_allclose(pre.filter_signal(raw), pre.filter_signal(raw.T).T)
+
+
 def test_clinical_feature_extraction_wnl():
     reader = DicomEkgReader()
     wf_ext = Cardio7WaveformExtractor(target_sampling_rate=100)

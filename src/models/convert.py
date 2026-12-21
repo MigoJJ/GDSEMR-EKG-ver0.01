@@ -2,8 +2,8 @@
 EKG-GDS-2026: Precision conversion for deployment (fp32 -> fp16).
 
 Repository layout for models/:
-  ekg_resnet18_fp32.onnx  master weights (Git LFS)
-  ekg_resnet18_fp16.onnx  inference copy, half the size (Git LFS)
+  ekg_multiscale_se_bigru_v2_fp32.onnx  master weights (Git LFS)
+  ekg_multiscale_se_bigru_v2_fp16.onnx  inference copy, half the size (Git LFS)
   *.json                  sidecar metadata (plain git)
 
 fp16 graphs keep fp32 inputs and outputs (keep_io_types=True), so the classifier

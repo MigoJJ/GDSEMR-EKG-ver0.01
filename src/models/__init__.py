@@ -1,1 +1,1 @@
-# EKG-GDS-2026 diagnostic model package (1D-ResNet18 + ONNX)
+# EKG-GDS-2026 diagnostic model package (Multi-Scale 1D CNN + SE + BiGRU + ONNX)

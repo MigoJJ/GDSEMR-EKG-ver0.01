@@ -1,8 +1,8 @@
 """
-Demo: DICOM -> 12-lead signal -> features -> rules (4th UD STEMI) + 1D-ResNet18 ONNX report.
+Demo: DICOM -> 12-lead signal -> features -> rules (4th UD STEMI) + Multi-Scale 1D CNN + SE + BiGRU ONNX report.
 
 Usage:
-  .venv/bin/python demo_diagnose.py                       # uses models/ekg_resnet18.onnx if present
+  .venv/bin/python demo_diagnose.py                       # uses models/ekg_multiscale_se_bigru_v2_fp32.onnx if present
   .venv/bin/python demo_diagnose.py --export-placeholder  # write an UNTRAINED model, then run
   .venv/bin/python demo_diagnose.py --model path/to.onnx
 """
@@ -15,21 +15,21 @@ from src.waveform_extractor import Cardio7WaveformExtractor
 from src.feature_extractor import ECGFeatureExtractor
 from src.diagnostic_pipeline import DiagnosticPipeline
 from src.models.onnx_classifier import export_onnx, DIAGNOSIS_CLASSES
-from src.models.resnet1d import ResNet1D18
+from src.models.multiscale_cnn import MultiScaleSEBiGRU
 
 ROOT = Path(__file__).parent
-DEFAULT_MODEL = ROOT / "models" / "ekg_resnet18.onnx"
+DEFAULT_MODEL = ROOT / "models" / "ekg_multiscale_se_bigru_v2_fp32.onnx"
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--export-placeholder", action="store_true",
-                        help="Export an untrained (random-weight) ResNet1D18 to --model first.")
+                        help="Export an untrained (random-weight) MultiScaleSEBiGRU to --model first.")
     args = parser.parse_args()
 
     if args.export_placeholder:
-        export_onnx(ResNet1D18(num_classes=len(DIAGNOSIS_CLASSES)), args.model, trained=False)
+        export_onnx(MultiScaleSEBiGRU(num_classes=len(DIAGNOSIS_CLASSES)), args.model, trained=False)
         print(f"Exported UNTRAINED placeholder model: {args.model}")
 
     dcm_files = sorted((ROOT / "DiCOM").glob("*.dcm"))
@@ -39,7 +39,7 @@ def main():
     pipeline = DiagnosticPipeline(onnx_path=args.model)
 
     print("=" * 78)
-    print("EKG-GDS-2026: Rules (4th UD STEMI) + 1D-ResNet18 ONNX Diagnostic Report (Phase 4)")
+    print("EKG-GDS-2026: Rules (4th UD STEMI) + Multi-Scale 1D CNN + SE + BiGRU ONNX Diagnostic Report (Phase 4)")
     print("=" * 78)
 
     for idx, f in enumerate(dcm_files, 1):
