@@ -1,10 +1,12 @@
 """
-Tests for the 1D-ResNet18 model, ONNX export/inference, and the rules + AI diagnostic pipeline.
+Tests for the Multi-Scale 1D CNN + SE + BiGRU model, ONNX export/inference, and the rules + AI diagnostic pipeline.
 """
 
 import numpy as np
+import json
 import pytest
 import torch
+import onnxruntime as ort
 
 from src.clinical_engine import assess_stemi
 from src.diagnostic_pipeline import DiagnosticPipeline, DiagnosticReport
@@ -15,7 +17,7 @@ from src.models.onnx_classifier import (
     ModelPrediction,
     export_onnx,
 )
-from src.models.resnet1d import ResNet1D18
+from src.models.multiscale_cnn import MultiScaleSEBiGRU
 
 
 def _features(st_devs, pr_ms=160.0, lvh=False) -> QuantitativeFeatures:
@@ -35,17 +37,28 @@ def _features(st_devs, pr_ms=160.0, lvh=False) -> QuantitativeFeatures:
 def exported_model(tmp_path_factory):
     """Randomly initialized (untrained) model exported to ONNX, shared across tests."""
     torch.manual_seed(0)
-    model = ResNet1D18(num_classes=len(DIAGNOSIS_CLASSES))
-    path = tmp_path_factory.mktemp("models") / "ekg_resnet18.onnx"
+    model = MultiScaleSEBiGRU(num_classes=len(DIAGNOSIS_CLASSES))
+    path = tmp_path_factory.mktemp("models") / "ekg_multiscale_se_bigru_v2.onnx"
     export_onnx(model, path, trained=False)
     return model, path
 
 
-def test_resnet18_output_shape():
-    model = ResNet1D18(num_classes=4).eval()
+def test_multiscale_output_shape():
+    model = MultiScaleSEBiGRU(num_classes=4).eval()
     with torch.no_grad():
         out = model(torch.randn(3, 12, 1000))
     assert out.shape == (3, 4)
+
+
+def test_multiscale_stages_preserve_residual_shape():
+    model = MultiScaleSEBiGRU(num_classes=4).eval()
+    with torch.no_grad():
+        x = torch.randn(2, 12, 1000)
+        for stage, channels, length in ((model.stage1, 96, 500),
+                                        (model.stage2, 192, 250),
+                                        (model.stage3, 256, 125)):
+            x = stage(x)
+            assert x.shape == (2, channels, length)
 
 
 def test_onnx_matches_torch_output(exported_model):
@@ -63,6 +76,16 @@ def test_onnx_matches_torch_output(exported_model):
         assert pred.probabilities[cls] == pytest.approx(ref_probs[i], abs=1e-3)
 
 
+def test_onnx_dynamic_batch_matches_torch(exported_model):
+    model, path = exported_model
+    x = np.random.default_rng(42).normal(size=(3, 12, 1000)).astype(np.float32)
+    with torch.no_grad():
+        expected = model(torch.from_numpy(x)).numpy()
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    actual = session.run(None, {"ecg_mv": x})[0]
+    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+
+
 def test_placeholder_model_is_marked_untrained(exported_model):
     _, path = exported_model
     clf = EkgOnnxClassifier(path)
@@ -76,6 +99,16 @@ def test_predict_rejects_wrong_shape(exported_model):
     _, path = exported_model
     with pytest.raises(ValueError):
         EkgOnnxClassifier(path).predict(np.zeros((1000, 12), dtype=np.float32))
+
+
+def test_legacy_model_metadata_is_rejected(exported_model, tmp_path):
+    _, path = exported_model
+    meta = json.loads(path.with_suffix(".json").read_text())
+    meta["preprocessing"].pop("version")
+    legacy = tmp_path / "legacy.onnx"
+    legacy.with_suffix(".json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="preprocessing"):
+        EkgOnnxClassifier(legacy)
 
 
 def test_pipeline_without_model_uses_rules_only():

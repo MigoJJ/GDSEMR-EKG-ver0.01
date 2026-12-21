@@ -1,5 +1,5 @@
 """
-EKG-GDS-2026: Multi-label training and evaluation utilities for the 1D-ResNet18.
+EKG-GDS-2026: Multi-label training and evaluation utilities for the Multi-Scale 1D CNN + SE + BiGRU.
 
 - Loss: BCE with logits (one independent sigmoid per target).
 - Metrics: per-class AUROC (rank-based, no sklearn dependency).
@@ -11,7 +11,39 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import torch
+import warnings
+import random
 from torch import nn
+from ..preprocessor import PREPROCESSING_VERSION
+
+
+def seed_everything(seed: int = 42) -> None:
+    """Seed common RNGs; some GPU kernels may still be nondeterministic."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def build_pos_weight(train_targets: np.ndarray, max_weight: float = 15.0,
+                     device: str = "cpu") -> torch.Tensor:
+    """Compute clipped negative/positive ratios using training labels only."""
+    targets = np.asarray(train_targets)
+    if targets.ndim != 2 or not targets.shape[0] or not targets.shape[1]:
+        raise ValueError("train_targets must be a nonempty 2D array")
+    if not np.isin(targets, (0, 1)).all():
+        raise ValueError("train_targets must contain only binary 0/1 values")
+    if not np.isfinite(max_weight) or max_weight < 1:
+        raise ValueError("max_weight must be finite and at least 1")
+    counts = targets.sum(axis=0)
+    if np.any(counts == 0):
+        warnings.warn("Training targets include classes with no positive examples; "
+                      "weighting cannot teach those classes", UserWarning, stacklevel=2)
+    positive = np.clip(counts, 1, None)
+    negative = np.clip(len(targets) - positive, 1, None)
+    weights = np.clip(negative / positive, 1.0, max_weight)
+    return torch.tensor(weights, dtype=torch.float32, device=device)
 
 
 def build_loss(pos_weight: Optional[torch.Tensor] = None) -> nn.Module:
@@ -25,6 +57,7 @@ def train_one_epoch(
     optimizer: torch.optim.Optimizer,
     criterion: nn.Module,
     device: str = "cpu",
+    max_grad_norm: Optional[float] = 5.0,
 ) -> float:
     """Run one training epoch and return the mean loss."""
     model.train()
@@ -35,6 +68,8 @@ def train_one_epoch(
         optimizer.zero_grad()
         loss = criterion(model(x), y)
         loss.backward()
+        if max_grad_norm is not None:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         optimizer.step()
         total += float(loss.item()) * x.shape[0]
         count += x.shape[0]
@@ -92,6 +127,7 @@ def save_checkpoint(path, model, optimizer, scheduler, epoch: int, best_metric: 
             "epoch": epoch,
             "best_metric": best_metric,
             "history": history,
+            "preprocessing_version": PREPROCESSING_VERSION,
         },
         path,
     )
@@ -100,6 +136,8 @@ def save_checkpoint(path, model, optimizer, scheduler, epoch: int, best_metric: 
 def load_checkpoint(path, model, optimizer, scheduler) -> tuple:
     """Restore state in place. Returns (epoch, best_metric, history)."""
     state = torch.load(path, map_location="cpu", weights_only=False)
+    if state.get("preprocessing_version") != PREPROCESSING_VERSION:
+        raise ValueError("Checkpoint preprocessing is incompatible; start a new training run")
     model.load_state_dict(state["model"])
     optimizer.load_state_dict(state["optimizer"])
     scheduler.load_state_dict(state["scheduler"])
@@ -135,6 +173,8 @@ def fit(
     start_epoch, best, history = 0, -float("inf"), []
     last = ckpt_dir / "last.pt"
     if last.exists():
+        if not (ckpt_dir / "best.pt").is_file():
+            raise FileNotFoundError("Cannot resume without best.pt from the same training run")
         start_epoch, best, history = load_checkpoint(last, model, optimizer, scheduler)
         start_epoch += 1
 
@@ -146,14 +186,18 @@ def fit(
         y_prob, y_true = predict_probabilities(model, val_loader, device)
         per_cls = per_class_auroc(y_true, y_prob, _class_names(y_true))
         valid = [v for v in per_cls.values() if not np.isnan(v)]
-        val_auc = float(np.mean(valid)) if valid else float("nan")
+        if not valid:
+            raise ValueError("Validation AUROC is undefined for all classes; check validation labels")
+        val_auc = float(np.mean(valid))
 
         history.append({"epoch": epoch, "train_loss": train_loss, "val_macro_auroc": val_auc})
         improved = (not np.isnan(val_auc)) and val_auc > best
         if improved:
             best = val_auc
             bad_epochs = 0
-            torch.save(model.state_dict(), ckpt_dir / "best.pt")
+            torch.save({"model": model.state_dict(), "preprocessing_version": PREPROCESSING_VERSION,
+                        "classes": _class_names(y_true)},
+                       ckpt_dir / "best.pt")
         else:
             bad_epochs += 1
 

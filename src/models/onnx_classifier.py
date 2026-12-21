@@ -1,5 +1,5 @@
 """
-EKG-GDS-2026: ONNX export and inference wrapper for the 1D-ResNet18 diagnostic model.
+EKG-GDS-2026: ONNX export and inference wrapper for ECG diagnostic models.
 
 Multi-label output: each target has an independent sigmoid probability.
 Each exported `<name>.onnx` has a sidecar `<name>.json` recording the class order,
@@ -17,30 +17,34 @@ from typing import Dict, List, Optional, Union
 
 import numpy as np
 
-from ..preprocessor import ECGPreprocessor
+from ..preprocessor import ECGPreprocessor, PREPROCESSING_VERSION
 from .labels import DIAGNOSIS_CLASSES
-from .resnet1d import INPUT_LEADS, INPUT_SAMPLES, ResNet1D18
+from .multiscale_cnn import INPUT_LEADS, INPUT_SAMPLES
 
 __all__ = ["DIAGNOSIS_CLASSES", "ModelPrediction", "EkgOnnxClassifier", "export_onnx"]
 
 SAMPLING_RATE_HZ = 100
 PREPROCESSING = {
     "module": "src.preprocessor.ECGPreprocessor",
+    "version": PREPROCESSING_VERSION,
+    "bandpass_implementation": "butterworth_sosfiltfilt",
+    "filter_order": 3,
     "bandpass_hz": [0.5, 40.0],
     "notch_hz": 60.0,
+    "notch_applied": False,  # 60 Hz is above Nyquist at 100 Hz
     "baseline_correction": True,
     "applied_at": "EkgOnnxClassifier.predict",
 }
 
 
 def export_onnx(
-    model: ResNet1D18,
+    model,
     onnx_path: Union[str, Path],
     classes: Optional[List[str]] = None,
     trained: bool = False,
     opset: int = 17,
 ) -> Path:
-    """Export a ResNet1D18 to ONNX (batch axis dynamic) and write its sidecar JSON."""
+    """Export an ECG model to ONNX (batch axis dynamic) and write metadata."""
     import torch
 
     onnx_path = Path(onnx_path)
@@ -61,7 +65,7 @@ def export_onnx(
     )
 
     meta = {
-        "model": "ResNet1D18",
+        "model": type(model).__name__,
         "trained": bool(trained),
         "classes": classes,
         "task": "multilabel",
@@ -107,6 +111,8 @@ class EkgOnnxClassifier:
         if not meta_path.exists():
             raise FileNotFoundError(f"Sidecar metadata not found: {meta_path}")
         self.meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if self.meta.get("preprocessing", {}).get("version") != PREPROCESSING_VERSION:
+            raise ValueError("Model preprocessing is incompatible; use matching code or retrain and export")
         if self.meta.get("output_activation", "sigmoid") != "sigmoid":
             raise ValueError("Only sigmoid (multi-label) outputs are supported")
         self.classes: List[str] = self.meta["classes"]

@@ -7,3 +7,6 @@ pytest>=8.0.0
 torch>=2.0.0  # CPU build recommended: --index-url https://download.pytorch.org/whl/cpu
 onnx>=1.15.0
 onnxruntime>=1.17.0
+
+pandas>=2.0
+wfdb>=4.0

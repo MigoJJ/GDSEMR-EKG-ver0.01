@@ -11,10 +11,11 @@ import pytest
 import torch
 import wfdb
 
-from src.data.ptbxl import PROJECT_LEADS, load_cache, prepare_cache, reorder_leads
+from src.data.ptbxl import (PROJECT_LEADS, load_cache, prepare_cache, reorder_leads,
+                            create_ptbxl_dataloaders, load_ptbxl_metadata)
 from src.models.dataset import EcgDataset
 from src.models.labels import DIAGNOSIS_CLASSES
-from src.models.resnet1d import ResNet1D18
+from src.models.multiscale_cnn import MultiScaleSEBiGRU
 from src.models.train import fit
 
 PTBXL_LEAD_NAMES = ["I", "II", "III", "AVR", "AVL", "AVF", "V1", "V2", "V3", "V4", "V5", "V6"]
@@ -87,11 +88,39 @@ def test_prepare_cache_splits_and_targets(ptbxl_dir, tmp_path):
     assert (data["y_train"].sum(axis=1) == 0).any()
 
 
+def test_direct_loaders_match_cached_validation(ptbxl_dir, tmp_path):
+    prepare_cache(ptbxl_dir, tmp_path)
+    cached = load_cache(tmp_path / "ptbxl_100hz.npz")
+    train, val, test, train_labels = create_ptbxl_dataloaders(
+        ptbxl_dir, batch_size=4, num_workers=0, preload_to_ram=True,
+        train_folds=(1, 2, 3, 4, 5, 6, 8), test_folds=(7,))
+    assert len(train.dataset) == len(train_labels)
+    assert len(val.dataset) == len(cached["y_val"])
+    assert len(test.dataset) > 0
+    x, y = val.dataset[0]
+    np.testing.assert_allclose(x.numpy(), cached["X_val"][0], atol=2e-4)
+    np.testing.assert_array_equal(y.numpy(), cached["y_val"][0])
+    df, labels = load_ptbxl_metadata(ptbxl_dir)
+    assert len(df) == len(labels) == 19
+
+
+def test_direct_loaders_reject_overlapping_folds(ptbxl_dir):
+    with pytest.raises(ValueError, match="overlap"):
+        create_ptbxl_dataloaders(ptbxl_dir, num_workers=0, val_folds=(1,))
+
+
 def test_prepare_cache_fails_on_unknown_label_code(tmp_path, monkeypatch):
     root = _make_ptbxl(tmp_path / "ptbxl_bad", n=4)
     pd.DataFrame({"description": ["x"]}, index=["NORM"]).to_csv(root / "scp_statements.csv")
     with pytest.raises(ValueError, match="not found in scp_statements"):
         prepare_cache(root, tmp_path / "out")
+
+
+def test_old_cache_is_rejected(tmp_path):
+    path = tmp_path / "legacy.npz"
+    np.savez(path, X_train=np.zeros((1, 12, 1000)))
+    with pytest.raises(ValueError, match="regenerate"):
+        load_cache(path)
 
 
 def test_dataset_augmentation_changes_signal_but_plain_does_not():
@@ -117,14 +146,14 @@ def test_fit_writes_checkpoints_and_resumes(tmp_path):
     val = torch.utils.data.DataLoader(EcgDataset(x, y), batch_size=8)
 
     ckpt = tmp_path / "ckpt"
-    model = ResNet1D18(num_classes=4)
+    model = MultiScaleSEBiGRU(num_classes=4)
     fit(model, train, val, epochs=2, ckpt_dir=ckpt, lr=1e-3)
     assert (ckpt / "last.pt").exists()
     # Classes 0 and 3 have both labels in validation, so validation AUROC is defined
     assert (ckpt / "best.pt").exists()
 
     # Resume: a second call with more epochs continues from epoch 2 and keeps history
-    model2 = ResNet1D18(num_classes=4)
+    model2 = MultiScaleSEBiGRU(num_classes=4)
     result = fit(model2, train, val, epochs=3, ckpt_dir=ckpt, lr=1e-3)
     epochs_run = [h["epoch"] for h in result["history"]]
     assert epochs_run == [0, 1, 2]

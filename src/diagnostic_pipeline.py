@@ -1,6 +1,6 @@
 """
 EKG-GDS-2026: Diagnostic pipeline combining the 4th Universal Definition rule engine
-with the 1D-ResNet18 ONNX model.
+with the Multi-Scale 1D CNN + SE + BiGRU ONNX model.
 
 Decision policy:
 - STEMI status is decided only by the rule engine (clinical_engine.assess_stemi).
